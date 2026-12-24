@@ -6,7 +6,7 @@ import os
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from typing import Optional
-
+from uuid import UUID
 import logging
 
 # --- Logging Setup ---
@@ -140,95 +140,53 @@ def register_hirer(hirer: HirerRegister):
         
     
 class RequestCreate(BaseModel):
-    hirer_id: str
+    hirer_id: UUID
+    worker_id: UUID
     problem: str
     matched_skill: str
 
 
+
+
 @app.post("/requests/create")
-def create_request(req: RequestCreate):
-    logger.info(f"New request — hirer: {req.hirer_id}, problem: {req.problem}")
-    
-    # Check hirer exists
-    existing_hirer = supabase.table("hirers").select("id").eq("id", req.hirer_id).execute()
+def create_request(req:RequestCreate):
+     hirer = supabase.table("hirers").select("id").eq("id", str(req.hirer_id)).execute()
+     if not hirer.data:
+            logger.warning(f"Request creation failed — hirer not found: {req.hirer_id}")
+            raise HTTPException(status_code=404, detail="Hirer not found")
 
-    if not existing_hirer.data:
-        logger.warning(f"Request creation failed — hirer not found: {req.hirer_id}")
-        raise HTTPException(status_code=404, detail="Hirer not found")
-    # Find available workers with that skill
+     worker = supabase.table("workers").select("id").eq("id",str(req.worker_id)).eq("is_available", True).execute()
+     if not worker.data:
+            logger.warning(f"Request creation failed — worker not found or unavailable: {req.worker_id}")
+            raise HTTPException(status_code=404, detail="Worker not found or unavailable")
 
-    available_workers = supabase.table("workers").select("id, name, phone, skill ,  area, day_wage , rating").ilike("skill", req.matched_skill).eq("is_available", True).execute()
- 
-    if not available_workers.data:
-        logger.warning(f"No available workers found for skill: {req.matched_skill}")
-        raise HTTPException(status_code=404, detail="No available workers found for the requested skill")
-    
-    try:
-        data = {
-            "hirer_id": req.hirer_id,
-            "problem": req.problem,
-            "matched_skill": req.matched_skill,
-            "status": "pending"
-        }
-        result = supabase.table("requests").insert(data).execute()
-        logger.info(f"Request created — id: {result.data[0]['id']}, skill: {req.matched_skill}")
-        return {
-            "message": "Request created",
-            "request": result.data[0],
-            "available_workers": available_workers.data
-        }
-    except Exception as e:
-        logger.error(f"Request creation failed — error: {str(e)}")
-        raise HTTPException(status_code=500, detail="Failed to create request")
+     result = supabase.table("requests").insert(req.model_dump(mode="json")).execute()
+     logger.info(f"Request created — id: {result.data[0]['id']}, hirer_id: {req.hirer_id}, worker_id: {req.worker_id}")
+     return result.data[0]
 
+def answer_request(request_id: UUID, worker_id: UUID, new_status: str):
+    result = (
+        supabase.table("requests")
+        .update({"status": new_status})
+        .eq("id", str(request_id))
+        .eq("worker_id", str(worker_id))
+        .eq("status", "pending")
+        .execute()
+    )
+    if not result.data:
+        logger.warning(f"Cannot mark {request_id} as {new_status}")
+        raise HTTPException(status_code=409, detail="Not your request, or already answered")
+    logger.info(f"Request {request_id} is now {new_status}")
+    return result.data[0]
 
 @app.put("/requests/{request_id}/accept")
-def accept_request(request_id: str, worker_id: str):
-    
-    logger.info(f"Accept attempt — request: {request_id}, worker: {worker_id}")
-    
-    # Check request exists and is pending
-    req = supabase.table("requests").select("*").eq("id", request_id).eq("status", "pending").execute()
-    if not req.data:
-        logger.warning(f"Accept failed — request not found or not pending: {request_id}")
-        raise HTTPException(status_code=404, detail="Request not found or already handled")
-    
-    try:
-        # Update request with worker and status
-        supabase.table("requests").update({
-            "worker_id": worker_id,
-            "status": "accepted"
-        }).eq("id", request_id).execute()
-        
-        # Mark worker as busy
-        supabase.table("workers").update({
-            "is_available": False
-        }).eq("id", worker_id).execute()
-        
-        logger.info(f"Request accepted — request: {request_id}, worker: {worker_id}")
-        return {"message": "Request accepted"}
-    except Exception as e:
-        logger.error(f"Accept failed — error: {str(e)}")
-        raise HTTPException(status_code=500, detail="Failed to accept request")
-
+def accept_request(request_id: UUID, worker_id: UUID):
+    request = answer_request(request_id, worker_id, "accepted")
+    supabase.table("workers").update({"is_available": False}).eq("id", str(worker_id)).execute()
+    return request
 
 @app.put("/requests/{request_id}/decline")
-def decline_request(request_id: str, worker_id: str):
-    
-    logger.info(f"Decline attempt — request: {request_id}, worker: {worker_id}")
-    
-    req = supabase.table("requests").select("*").eq("id", request_id).eq("status", "pending").execute()
-    if not req.data:
-        logger.warning(f"Decline failed — request not found or not pending: {request_id}")
-        raise HTTPException(status_code=404, detail="Request not found or already handled")
-    
-    try:
-        supabase.table("requests").update({
-            "status": "declined"
-        }).eq("id", request_id).execute()
-        
-        logger.info(f"Request declined — request: {request_id}")
-        return {"message": "Request declined"}
-    except Exception as e:
-        logger.error(f"Decline failed — error: {str(e)}")
-        raise HTTPException(status_code=500, detail="Failed to decline request")
+def decline_request(request_id: UUID, worker_id: UUID):
+    return answer_request(request_id, worker_id, "declined")
+
+     
